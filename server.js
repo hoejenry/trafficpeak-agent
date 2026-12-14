@@ -191,18 +191,9 @@ app.post('/api/chat', async (req, res) => {
   res.end();
 });
 
-// ── Dashboard ──────────────────────────────────────────────────────────────────
+// ── Schema discovery ──────────────────────────────────────────────────────────
 
-app.get('/api/dashboard', async (req, res) => {
-  const tpAccount = getTpAccount(req);
-  const { database, table } = req.query;
-  if (!database || !table) return res.status(400).json({ error: 'database and table required.' });
-
-  const fqt  = `${database}.${table}`;
-  const run  = sql => toolMap['tp_run_select_query'].handler({ query: sql, _tp_account: tpAccount });
-  const safe = async fn => { try { return await fn(); } catch (e) { return { error: e.message }; } };
-
-  // Discover schema so we can pick the right column names
+async function discoverSchema(database, table, tpAccount) {
   let columns = [];
   try {
     const info = await toolMap['tp_get_table_info'].handler({ database, table, _tp_account: tpAccount });
@@ -221,6 +212,21 @@ app.get('/api/dashboard', async (req, res) => {
     if (!columns.length) return candidates[0]; // no schema — try first candidate anyway
     return candidates.find(c => columns.some(col => col.toLowerCase() === c.toLowerCase())) || null;
   };
+  return { columns, findCol };
+}
+
+// ── Dashboard ──────────────────────────────────────────────────────────────────
+
+app.get('/api/dashboard', async (req, res) => {
+  const tpAccount = getTpAccount(req);
+  const { database, table } = req.query;
+  if (!database || !table) return res.status(400).json({ error: 'database and table required.' });
+
+  const fqt  = `${database}.${table}`;
+  const run  = sql => toolMap['tp_run_select_query'].handler({ query: sql, _tp_account: tpAccount });
+  const safe = async fn => { try { return await fn(); } catch (e) { return { error: e.message }; } };
+
+  const { columns, findCol } = await discoverSchema(database, table, tpAccount);
 
   const ipCol   = findCol('cliIP', 'clientIP', 'client_ip', 'reqIp', 'remoteIP', 'ip', 'srcIP', 'xForwardedFor');
   const uaCol   = findCol('UA', 'userAgent', 'ua', 'user_agent', 'reqUserAgent', 'reqUA', 'httpUserAgent');
@@ -351,6 +357,116 @@ app.get('/api/dashboard', async (req, res) => {
   ]);
 
   res.json({ cdnTraffic, securityEvents, topIPs, topUserAgents, topWafRules, cacheStats, summary, aiBotBreakdown, botByCountry, _schema: { columns, ipCol, uaCol, denCol, hostCol, countryCol } });
+});
+
+// ── Threat hunt: NemesIIS / ARTEX (CVE-2026-142748) ───────────────────────────
+
+const NEMESIIS_SINCE    = '2026-12-08 00:00:00';
+const NEMESIIS_SHELL_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)';
+const NEMESIIS_MAX_DAYS = 14;
+
+app.get('/api/threat-hunt/nemesiis', async (req, res) => {
+  const tpAccount = getTpAccount(req);
+  const { database, table } = req.query;
+  if (!database || !table) return res.status(400).json({ error: 'database and table required.' });
+  if (!/^[\w.]+$/.test(database) || !/^[\w.]+$/.test(table))
+    return res.status(400).json({ error: 'invalid database or table name.' });
+
+  const fqt  = `${database}.${table}`;
+  const run  = sql => toolMap['tp_run_select_query'].handler({
+    query: sql, purpose: 'Threat hunt: NemesIIS/ARTEX (CVE-2026-142748) edge indicators', _tp_account: tpAccount,
+  });
+  const safe = async fn => { try { return await fn(); } catch (e) { return { error: e.message }; } };
+
+  const { columns, findCol } = await discoverSchema(database, table, tpAccount);
+  const uaCol   = findCol('UA', 'userAgent', 'ua', 'user_agent', 'reqUserAgent', 'reqUA', 'httpUserAgent');
+  const pathCol = findCol('reqPath', 'path', 'urlPath', 'uri', 'requestPath', 'url');
+  const ipCol   = findCol('cliIP', 'clientIP', 'client_ip', 'reqIp', 'remoteIP', 'ip', 'srcIP');
+  const hostCol = findCol('reqHost', 'host', 'hostname', 'vhost', 'reqHostname', 'serverName');
+  const missing = Object.entries({ userAgent: uaCol, path: pathCol, clientIP: ipCol, host: hostCol })
+    .filter(([, v]) => !v).map(([k]) => k);
+  if (missing.length)
+    return res.json({ error: `Required column(s) not found: ${missing.join(', ')}. Available: ${columns.join(', ')}` });
+
+  const isExploitUa = `positionCaseInsensitive(${uaCol}, 'nemesiis-cve-2026-142748') > 0`;
+  const isNemUa     = `positionCaseInsensitive(${uaCol}, 'nemesiis') > 0`;
+  const isShellUa   = `${uaCol} = '${NEMESIIS_SHELL_UA}'`;
+  const isShellPath = `(match(${pathCol}, '(?i)/g[0-9a-f]{10}\\\\.aspx$') OR match(${pathCol}, '(?i)\\\\.q7x$'))`;
+
+  // TrafficPeak rejects queries spanning more than 24h, so scan one UTC day per query.
+  const DAY = 86400;
+  const sinceSec = Date.parse(NEMESIIS_SINCE.replace(' ', 'T') + 'Z') / 1000;
+  const todayStart = Math.floor(Date.now() / 1000 / DAY) * DAY;
+  const firstDay = Math.max(sinceSec, todayStart - (NEMESIIS_MAX_DAYS - 1) * DAY);
+  const days = [];
+  for (let d = firstDay; d <= todayStart; d += DAY) days.push(d);
+
+  const toRows = r => {
+    if (!r || r.error || r.text || !Array.isArray(r.rows)) return null;
+    const cols = r.columns || [];
+    return r.rows.map(row => Array.isArray(row) ? Object.fromEntries(cols.map((c, i) => [c, row[i]])) : row);
+  };
+  const resultError = r => r?.error || (r?.text ? r.text.split('\n')[0] : (toRows(r) ? null : 'unexpected response'));
+
+  const scanDay = async dayStart => {
+    const win = `reqTimeSec >= toDateTime(${dayStart}, 'UTC') AND reqTimeSec < toDateTime(${dayStart + DAY}, 'UTC')`;
+    const cov = await safe(() => run(
+      `SELECT count() AS total_requests, toUnixTimestamp(min(reqTimeSec)) AS first_seen, toUnixTimestamp(max(reqTimeSec)) AS last_seen,
+              countIf(${isExploitUa}) AS exploit_ua, countIf(${isNemUa}) AS nemesiis_ua, countIf(${isShellUa}) AS shell_ua, countIf(${isShellPath}) AS shell_path
+       FROM ${fqt} WHERE ${win}`
+    ));
+    const err = resultError(cov);
+    if (err) return { error: err };
+    const c = toRows(cov)[0] || {};
+    const out = { cov: c, matches: [] };
+    if (!(+c.nemesiis_ua || +c.shell_ua || +c.shell_path)) return out;
+    const mat = await safe(() => run(
+      `SELECT multiIf(${isShellPath} AND ${isShellUa}, 'critical', ${isExploitUa}, 'critical', ${isShellPath}, 'high', ${isNemUa}, 'medium', 'low') AS severity,
+              multiIf(${isShellPath} AND ${isShellUa}, 'Web shell path + shell UA', ${isExploitUa}, 'Exploit PoC UA',
+                      ${isShellPath}, 'Web shell path', ${isNemUa}, 'NemesIIS-named scanner UA', 'Shell-style UA only') AS indicator,
+              ${hostCol} AS hostname, ${pathCol} AS path, ${ipCol} AS ip, statusCode AS status,
+              count() AS hits, toUnixTimestamp(min(reqTimeSec)) AS first_seen, toUnixTimestamp(max(reqTimeSec)) AS last_seen
+       FROM ${fqt}
+       WHERE ${win} AND (${isNemUa} OR ${isShellUa} OR ${isShellPath})
+       GROUP BY severity, indicator, hostname, path, ip, status ORDER BY hits DESC LIMIT 100`
+    ));
+    const merr = resultError(mat);
+    if (merr) return { error: merr, cov: c };
+    out.matches = toRows(mat);
+    return out;
+  };
+
+  const results = [];
+  for (let i = 0; i < days.length; i += 4) {
+    results.push(...await Promise.all(days.slice(i, i + 4).map(scanDay)));
+  }
+
+  const failed  = results.filter(r => r.error);
+  const covRows = results.filter(r => r.cov).map(r => r.cov);
+  const sum = k => covRows.reduce((n, c) => n + (+c[k] || 0), 0);
+  const seen = covRows.filter(c => +c.total_requests > 0);
+  const merged = new Map();
+  for (const r of results) for (const m of r.matches || []) {
+    const key = [m.severity, m.indicator, m.hostname, m.path, m.ip, m.status].join('\u0001');
+    const e = merged.get(key);
+    if (!e) merged.set(key, { ...m, hits: +m.hits });
+    else { e.hits += +m.hits; e.first_seen = Math.min(e.first_seen, m.first_seen); e.last_seen = Math.max(e.last_seen, m.last_seen); }
+  }
+  const sevRank = { critical: 0, high: 1, medium: 2, low: 3 };
+  const rows = [...merged.values()].sort((x, y) => sevRank[x.severity] - sevRank[y.severity] || y.hits - x.hits).slice(0, 100);
+
+  res.json({
+    since: NEMESIIS_SINCE,
+    days: { total: days.length, failed: failed.length, errors: [...new Set(failed.map(f => f.error))].slice(0, 3) },
+    coverage: {
+      total_requests: sum('total_requests'),
+      first_seen: seen.length ? Math.min(...seen.map(c => +c.first_seen)) : null,
+      last_seen:  seen.length ? Math.max(...seen.map(c => +c.last_seen))  : null,
+      exploit_ua: sum('exploit_ua'), nemesiis_ua: sum('nemesiis_ua'), shell_ua: sum('shell_ua'), shell_path: sum('shell_path'),
+    },
+    matches: rows,
+    _schema: { uaCol, pathCol, ipCol, hostCol },
+  });
 });
 
 app.listen(PORT, () => {

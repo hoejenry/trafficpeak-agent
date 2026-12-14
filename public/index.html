@@ -281,6 +281,15 @@
   .dash-refresh-btn { background: none; border: 1px solid var(--border); border-radius: var(--radius); color: var(--muted); padding: 4px 10px; font-size: 11px; font-weight: 500; cursor: pointer; }
   .dash-refresh-btn:hover:not(:disabled) { color: var(--text); border-color: var(--text); }
   .dash-refresh-btn:disabled { opacity: .4; cursor: not-allowed; }
+  .hunt-banner { padding: 10px 12px; border-radius: var(--radius); font-size: 12px; margin-bottom: 10px; line-height: 1.5; border: 1px solid var(--border); }
+  .hunt-banner.ok   { color: var(--green); border-color: var(--green); }
+  .hunt-banner.bad  { color: var(--red);   border-color: var(--red); }
+  .hunt-banner.warn { color: var(--yellow); border-color: var(--yellow); }
+  .hunt-tiles { display: flex; gap: 10px; margin-bottom: 10px; }
+  .hunt-tile  { flex: 1; background: var(--surface2); border-radius: var(--radius); padding: 8px 12px; }
+  .hunt-tile .n { font-size: 18px; font-weight: 700; font-family: var(--mono); }
+  .hunt-tile .l { font-size: 10px; color: var(--muted); text-transform: uppercase; letter-spacing: .04em; }
+  .hunt-note { font-size: 10px; color: var(--muted); margin-top: 8px; line-height: 1.5; }
   @media (max-width: 1050px) { .dash-row-panels { grid-template-columns: 1fr 1fr; } }
   @media (max-width:  700px) { .dash-row-charts { grid-template-columns: 1fr; } .dash-row-panels { grid-template-columns: 1fr 1fr; } }
 </style>
@@ -484,6 +493,7 @@
         <div class="qp" onclick="sendQuick(this)">Top 5 countries by request volume from the logs table today, ordered by most recent timestamp</div>
         <div class="qp" onclick="sendQuick(this)">Show me the schema of the logs table</div>
         <div class="qp" onclick="sendQuick(this)">WAF blocked requests from the last hour grouped by rule, ordered by most recent timestamp</div>
+        <div class="qp" onclick="sendNemesiisHunt()">Hunt for NemesIIS / ARTEX indicators (CVE-2026-142748)</div>
       </div>
       <div class="chat-input-row">
         <textarea class="chat-input" id="chat-input" placeholder="Ask a question about your traffic data…" rows="1"
@@ -724,6 +734,16 @@
             <div class="dash-geo-map" id="dash-geo-map"><div class="dash-spin" style="padding:20px">Loading…</div></div>
             <div class="dash-geo-list" id="dash-geo-list"><div class="dash-spin">Loading…</div></div>
           </div>
+        </div>
+
+        <!-- Threat hunt: NemesIIS / ARTEX -->
+        <div class="dash-card">
+          <div class="dash-card-hd">
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" style="color:#f85149"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z"/></svg>
+            NemesIIS / ARTEX Indicators
+            <span class="hd-sub">— CVE-2026-142748, edge-visible indicators since Dec 8, 2026</span>
+          </div>
+          <div class="dash-panel-body" id="dash-nemesiis"><div class="dash-spin">Loading…</div></div>
         </div>
 
       </div><!-- /dash-content -->
@@ -1290,6 +1310,19 @@ function sendQuick(el) {
   document.getElementById('chat-input').value = el.textContent;
   sendMessage();
 }
+const NEMESIIS_PROMPT = `Hunt the logs for the active TrafficPeak account for indicators of the NemesIIS / ARTEX campaign (CVE-2026-142748, ASP.NET on IIS), since 2026-12-08 00:00 UTC (first observed exploitation was 2026-12-09).
+
+First discover the schema (list databases, tables, then get table info for the main request logs table) and map the user-agent, request path, client IP, hostname, status code, bytes and timestamp columns. Then run read-only ClickHouse queries for these edge-visible indicators:
+1. User agent containing "nemesiis" (the public PoC harness, e.g. nemesiis-cve-2026-142748-poc).
+2. User agent exactly "Mozilla/5.0 (Windows NT 10.0; Win64; x64)" with nothing after the closing parenthesis (used by the actor's scripts talking to web shells; low confidence on its own).
+3. Request paths matching g<10 hex digits>.aspx (regex /g[0-9a-f]{10}\\.aspx$, case-insensitive) or ending in .q7x. These are hidden web shells of about 1.5 KB.
+4. Any previously unseen .aspx path that suddenly receives POSTs from few IPs with small 200 responses.
+
+Report per indicator: hostname, path, client IPs, status codes, hit counts, first and last seen. State clearly how many requests and what time range you scanned so a clean result is meaningful. Treat shell-path hits with 2xx responses as a likely origin compromise and say what to do next (isolate the server, preserve evidence, check the origin for hidden .aspx files, rotate ASP.NET machine keys). Be explicit that edge logs cannot show the host artifacts (%TEMP% drv/mrsx/tdrv files, d.exe, mrsx.exe, PrintSpoofer hashes) or the X-NemesIIS response header, so those need EDR or origin-side checks. Do not claim the customer is clean beyond what the edge data shows.`;
+function sendNemesiisHunt() {
+  document.getElementById('chat-input').value = NEMESIIS_PROMPT;
+  sendMessage();
+}
 function scrollChat() {
   const el = document.getElementById('chat-messages');
   el.scrollTop = el.scrollHeight;
@@ -1484,7 +1517,7 @@ async function loadDashboard() {
   const btn = document.getElementById('dash-refresh-btn');
   if (btn) btn.disabled = true;
 
-  ['cdn','security','topips','topbots','waf','cache','aibot-bars','aibot-tbl'].forEach(id => {
+  ['cdn','security','topips','topbots','waf','cache','aibot-bars','aibot-tbl','nemesiis'].forEach(id => {
     const el = document.getElementById(`dash-${id}`);
     if (el) el.innerHTML = '<div class="dash-spin">Loading…</div>';
   });
@@ -1512,6 +1545,7 @@ async function loadDashboard() {
     renderDashCache(data.cacheStats);
     renderDashAiBot(data.aiBotBreakdown);
     renderDashGeo(data.botByCountry);
+    loadNemesiis();
 
     const upEl = document.getElementById('dash-updated');
     if (upEl) upEl.textContent = `· updated ${new Date().toLocaleTimeString()}`;
@@ -1785,6 +1819,81 @@ async function renderDashGeo(result) {
       },
     },
   });
+}
+
+async function loadNemesiis() {
+  const el = document.getElementById('dash-nemesiis');
+  if (!el) return;
+  try {
+    const res = await fetch(
+      `/api/threat-hunt/nemesiis?database=${encodeURIComponent(dashDb)}&table=${encodeURIComponent(dashTable)}`,
+      { headers: acctHeaders() }
+    );
+    const data = await res.json();
+    if (data.error) throw new Error(data.error);
+    renderNemesiis(data);
+  } catch (err) {
+    el.innerHTML = `<div class="dash-err">${esc(err.message)}</div>`;
+  }
+}
+
+function renderNemesiis(data) {
+  const el = document.getElementById('dash-nemesiis');
+  if (!el) return;
+  const note = `<div class="hunt-note">Edge logs only: request user agent and path indicators. Host artifacts (%TEMP% files, file hashes, PrintSpoofer) and the X-NemesIIS response header are not visible here and need EDR or origin-side checks. A NemesIIS-named UA or a shell-style UA alone only shows probing or low-confidence activity; shell paths returning 200 should be treated as a likely compromise.</div>`;
+  const cv = data.coverage || {};
+  const total    = +cv.total_requests || 0;
+  const nExploit = +cv.exploit_ua || 0;
+  const nNemOnly = Math.max(0, (+cv.nemesiis_ua || 0) - nExploit);
+  const nShellUa = +cv.shell_ua || 0;
+  const nPath    = +cv.shell_path || 0;
+  const fmtT = v => v == null ? '' : new Date(v * 1000).toISOString().slice(0, 16).replace('T', ' ') + 'Z';
+  const range = total ? `${fmtT(cv.first_seen)} to ${fmtT(cv.last_seen)}` : '';
+  const days = data.days || { total: 0, failed: 0, errors: [] };
+
+  let banner;
+  if (days.total && days.failed === days.total) {
+    el.innerHTML = `<div class="dash-err">Scan failed for all ${days.total} days: ${esc((days.errors || []).join(' | '))}</div>${note}`;
+    return;
+  }
+  if (nExploit + nPath > 0)
+    banner = `<div class="hunt-banner bad"><strong>High-confidence indicators found.</strong> ${fmt(nExploit)} exploit-PoC-UA and ${fmt(nPath)} web-shell-path requests out of ${fmt(total)} scanned (${esc(range)}).</div>`;
+  else if (nNemOnly + nShellUa > 0)
+    banner = `<div class="hunt-banner warn"><strong>Lower-confidence matches only.</strong> ${fmt(nNemOnly)} NemesIIS-named scanner UA and ${fmt(nShellUa)} shell-style UA requests out of ${fmt(total)} scanned (${esc(range)}). Review below; no web shell paths or exact PoC UA seen.</div>`;
+  else if (!total)
+    banner = `<div class="hunt-banner bad">No requests found since ${esc(data.since)} UTC. This table may not cover the window, so the scan is inconclusive.</div>`;
+  else
+    banner = `<div class="hunt-banner ok"><strong>No indicators found</strong> in ${fmt(total)} requests scanned (${esc(range)}).</div>`;
+  if (days.failed)
+    banner += `<div class="hunt-banner warn">${days.failed} of ${days.total} daily scans failed, so results are incomplete: ${esc((days.errors || []).join(' | '))}</div>`;
+
+  const tile = (n, label, color) => `<div class="hunt-tile"><div class="n" style="color:${n ? color : 'var(--green)'}">${fmt(n)}</div><div class="l">${label}</div></div>`;
+  const tiles = `<div class="hunt-tiles">
+    ${tile(nExploit, 'Exact PoC UA', 'var(--red)')}
+    ${tile(nPath, 'Web shell paths', 'var(--red)')}
+    ${tile(nNemOnly, 'NemesIIS-named UA', 'var(--yellow)')}
+    ${tile(nShellUa, 'Shell-style UA', 'var(--yellow)')}
+  </div>`;
+
+  let table = '';
+  const rows = data.matches || [];
+  if (rows.length) {
+    const sevColor = { critical: 'var(--red)', high: 'var(--red)', medium: 'var(--yellow)', low: 'var(--yellow)' };
+    table = `<table class="dtbl"><thead><tr><th>Severity</th><th>Indicator</th><th>Host</th><th>Path</th><th>Client IP</th><th>Status</th><th>Hits</th><th>First seen</th><th>Last seen</th></tr></thead><tbody>${
+      rows.map(r => `<tr>
+          <td style="color:${sevColor[r.severity] || 'var(--muted)'}">${esc(String(r.severity))}</td>
+          <td>${esc(String(r.indicator))}</td>
+          <td class="td-trunc" title="${esc(String(r.hostname || ''))}">${esc(String(r.hostname || ''))}</td>
+          <td class="td-trunc" title="${esc(String(r.path || ''))}">${esc(String(r.path || ''))}</td>
+          <td>${esc(String(r.ip || ''))}</td>
+          <td>${esc(String(r.status))}</td>
+          <td>${fmt(r.hits)}</td>
+          <td>${esc(fmtT(r.first_seen))}</td>
+          <td>${esc(fmtT(r.last_seen))}</td>
+        </tr>`).join('')
+    }</tbody></table>`;
+  }
+  el.innerHTML = banner + tiles + table + note;
 }
 
 function renderDashWaf(result) {

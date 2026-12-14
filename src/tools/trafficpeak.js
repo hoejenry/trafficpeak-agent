@@ -177,14 +177,15 @@ export const trafficpeakTools = [
     description: 'Execute a read-only SQL SELECT query against a TrafficPeak database. Use for traffic analysis, cache efficiency, error investigation, and custom analytics on Akamai delivery data. Limit: 100,000 rows, 2 GiB memory, 30-second timeout.',
     inputSchema: {
       type: 'object',
-      required: ['query'],
+      required: ['query', 'purpose'],
       properties: {
         query:    { type: 'string', description: 'A SQL SELECT statement. Only SELECT is permitted.' },
+        purpose:  { type: 'string', description: 'Short plain-language reason for running this query (required by TrafficPeak, recorded for auditing).' },
         database: { type: 'string', description: 'Target database. Use tp_list_databases to discover available databases.' },
       },
     },
-    handler: async ({ query, _tp_account } = {}) => {
-      const result = await callTP('run_select_query', { query }, _tp_account);
+    handler: async ({ query, purpose, _tp_account } = {}) => {
+      const result = await callTP('run_select_query', { query, purpose: purpose || 'TrafficPeak agent analytics query' }, _tp_account);
       return {
         ...result,
         howTo: [
