@@ -31,7 +31,7 @@ const anthropic = new Anthropic({
     : {},
 });
 
-const MODEL = process.env.CLAUDE_MODEL || 'claude-sonnet-4-6';
+const MODEL = process.env.CLAUDE_MODEL || process.env.ANTHROPIC_DEFAULT_SONNET_MODEL || 'claude-sonnet-4-6';
 
 const SYSTEM_PROMPT = `You are a TrafficPeak analytics assistant. TrafficPeak is a ClickHouse-based analytics platform for Akamai edge delivery data.
 
